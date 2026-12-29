@@ -1,5 +1,7 @@
 # Sparerow
 
+[![Tests](https://github.com/vovaddk/sparerow/actions/workflows/ci.yml/badge.svg)](https://github.com/vovaddk/sparerow/actions/workflows/ci.yml)
+
 A Claude Code plugin for bulk database changes that can be taken back. It is a skill, a small PHP tool and a hook, for WordPress, Laravel and any MySQL or MariaDB database.
 
 "Remove the duplicate posts" sounds simple. In a blog with two languages, "WordPress" and "Docker" are the titles of both the English and the Ukrainian article. A clean-up by title deletes translations, the count looks right, and nobody notices for days. Sparerow is built for that moment: it looks for what the change would break, keeps a copy of the rows, and can put them back without losing newer work.
@@ -86,7 +88,7 @@ What the skill adds every time is the part after the change: a list of what woul
 
 ## Limits
 
-- **The hook reads text.** A script that builds its SQL while it runs will pass. If `php` is not on the `PATH`, the hook does not run at all, and Claude Code does not stop the command. Treat it as a reminder, not as access control. For real protection, give Claude a database user that cannot write.
+- **The hook reads text.** A script that builds its SQL while it runs will pass, and so will one that is downloaded straight into a shell. If `php` is not on the `PATH`, the hook does not run at all, and Claude Code does not stop the command. Treat it as a reminder, not as access control. For real protection, give Claude a database user that cannot write.
 - **It is not a backup.** Copies cover the rows of one plan. Keep your normal dumps, above all before schema changes.
 - **The copies hold real data.** They are in `~/.sparerow`, outside the site folder, until you run `forget`.
 - **Size.** One plan changes up to 20,000 rows by default.
@@ -108,7 +110,7 @@ TEST_DB_HOST=127.0.0.1 TEST_DB_PORT=3306 TEST_DB_USER=root TEST_DB_PASSWORD=secr
 
 Without a server they fail. They are never skipped.
 
-I ran them on Windows with PHP 8.5, MySQL 8.4 and MariaDB 10.11. The workflow in `.github/workflows` covers Linux, PHP 8.1 and 8.5, MySQL 8.0 and 8.4, and MariaDB 10.6 and 11.4. Not tested: macOS, a live WordPress with WP-CLI, and a live Laravel application. The test databases have the same tables, but no application on top.
+They pass on Windows with PHP 8.5 and MySQL 8.4, and on every push on Linux with PHP 8.1 and 8.5, MySQL 8.0 and 8.4, and MariaDB 10.6 and 11.4. Not tested: macOS, a live WordPress with WP-CLI, and a live Laravel application. The test databases have the same tables, but no application on top.
 
 ## License
 

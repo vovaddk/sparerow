@@ -21,6 +21,10 @@ const PLAN_ID = '\d{8}-\d{6}-[a-z0-9-]+';
 const WRAPPERS = ['sudo', 'doas', 'env', 'time', 'nohup', 'exec', 'command', 'timeout', 'nice', 'winpty', 'docker', 'docker-compose', 'podman', 'kubectl',
     'ddev', 'lando', 'sail', 'herd', 'valet', 'symfony', 'vagrant', 'npx', 'npm', 'pnpm', 'yarn', 'bunx', 'wp-env', 'composer'];
 
+/** Programs that may name sparerow.php and never run it. */
+const READERS = ['git', 'gh', 'grep', 'egrep', 'rg', 'cat', 'head', 'tail', 'less', 'sed', 'wc', 'diff', 'ls', 'cp', 'mv', 'rm', 'chmod', 'cd', 'test', '[', 'echo', 'printf',
+    'for', 'export', 'type', 'get-content', 'select-string', 'write-output'];
+
 $mode = getenv('SPAREROW_GUARD') ?: 'ask';
 $input = json_decode((string) stream_get_contents(STDIN), true);
 if ($mode === 'off' || !is_array($input) || !is_array($input['tool_input'] ?? null)) {
@@ -29,11 +33,7 @@ if ($mode === 'off' || !is_array($input) || !is_array($input['tool_input'] ?? nu
 $tool = (string) ($input['tool_name'] ?? '');
 $command = (string) ($input['tool_input']['command'] ?? '');
 $why = str_starts_with($tool, 'mcp__') ? from_mcp($input['tool_input']) : from_command($command, (string) ($input['cwd'] ?? getcwd()), $tool === 'PowerShell');
-[$ours, $understood] = own_commands();
-// A call that was not understood must not pass in silence.
-if ($understood < substr_count($command, 'sparerow.php') && preg_match('/\bphp\b.*sparerow\.php/is', $command) && preg_match('/\b(?:apply|undo|forget)\b/i', $command)) {
-    $ours[] = 'Sparerow: this command may run or take back a plan. It cannot be read well enough to say which one.';
-}
+[$ours] = own_commands();
 if ($why !== null) {
     $ours[] = "Sparerow: {$why}. There is no plan, copy or undo for this. The bulk-change skill can do it so that it can be taken back.";
 }
@@ -74,12 +74,13 @@ function from_mcp(array $input): ?string
     return null;
 }
 
-function from_command(string $line, string $cwd, bool $powerShell, int $depth = 0): ?string
+/** @param array<string, string> $env what the program around this command hands down */
+function from_command(string $line, string $cwd, bool $powerShell, int $depth = 0, array $env = []): ?string
 {
     if ($depth > 3) {
         return trim($line) === '' ? null : 'the command is nested too deeply to be read before it runs';
     }
-    $commands = Shell::commands($line, $powerShell);
+    $commands = array_map(static fn (array $c) => ['env' => $c['env'] + $env] + $c, Shell::commands($line, $powerShell));
     foreach ($commands as $command) {
         // A script that the same line writes and then runs.
         foreach ($command['to'] as $file) {
@@ -90,11 +91,31 @@ function from_command(string $line, string $cwd, bool $powerShell, int $depth = 
     $first = null;
     foreach ($commands as $command) {
         // The rest is read too, because it can hold a call of sparerow.php.
+        [, $before] = own_commands();
         $why = one_command($command, $cwd, $powerShell, $depth);
         $first ??= $why;
+        if (own_commands()[1] === $before && hidden_call($command)) {
+            own_commands('Sparerow: this command may run or take back a plan. It cannot be read well enough to say which one.');
+        }
     }
 
     return $first;
+}
+
+/**
+ * A command that was not recognised, but names the tool and an action, or an action and a plan.
+ *
+ * @param array<string, mixed> $command
+ */
+function hidden_call(array $command): bool
+{
+    $name = tool_name($command['words'][0]);
+    if (in_array($name, READERS, true) || ($name === 'find' && preg_grep('/^-(?:exec|ok)/', $command['words']) === [])) {
+        return false;
+    }
+    $text = implode(' ', [...$command['words'], ...$command['input']]);
+
+    return (bool) preg_match('/sparerow\.php(?=.*(?:\b(?:apply|undo|forget)\b|\$))|\b(?:apply|undo|forget)\b\W+' . PLAN_ID . '/is', $text);
 }
 
 /** @param array<string, mixed> $command */
@@ -128,30 +149,35 @@ function one_command(array $command, string $cwd, bool $powerShell, int $depth):
                 $i += preg_match('/^-[piloFJLRDbcEeImOQSWw]$/', $arguments[$i]);
             }
 
-            return from_command(implode(' ', array_slice($arguments, $i + 1)), $cwd, false, $depth + 1);
+            return from_command(implode(' ', array_slice($arguments, $i + 1)), $cwd, false, $depth + 1, $command['env']);
         case 'su':
             foreach ($arguments as $i => $argument) {
                 if (in_array($argument, ['-c', '--command'], true)) {
-                    return from_command($arguments[$i + 1] ?? '', $cwd, false, $depth + 1);
+                    return from_command($arguments[$i + 1] ?? '', $cwd, false, $depth + 1, $command['env']);
                 }
             }
 
             return null;
+        case 'eval':
+            return from_command(implode(' ', $arguments), $cwd, false, $depth + 1, $command['env']);
         case 'source': case '.': case 'bash': case 'sh': case 'zsh': case 'powershell': case 'pwsh': case 'cmd':
             foreach ($arguments as $i => $argument) {
                 if (preg_match('~^(?:-\w*c|-command|/c)$~i', $argument)) {
-                    return from_command(implode(' ', array_slice($arguments, $i + 1)), $cwd, str_contains($name, 'p') && $name !== 'cmd', $depth + 1);
+                    return from_command(implode(' ', array_slice($arguments, $i + 1)), $cwd, str_contains($name, 'p') && $name !== 'cmd', $depth + 1, $command['env']);
                 }
                 if (preg_match('/\.sh$/', $argument) && ($text = file_text($argument, $cwd)) !== null) {
-                    return from_command($text, $cwd, false, $depth + 1);
+                    return from_command($text, $cwd, false, $depth + 1, $command['env']);
                 }
             }
             // A script from a heredoc or from echo before the pipe.
             $producer = end($command['from']);
             $scripts = [...$command['input'], ...($producer !== false && in_array(tool_name($producer['words'][0]), ['echo', 'printf', 'cat'], true)
-                ? [...$producer['input'], implode(' ', array_slice($producer['words'], 1))] : [])];
+                ? [...$producer['input'], ...printed($producer['words'])] : [])];
+            foreach ([...$command['files'], ...($producer !== false && tool_name($producer['words'][0]) === 'cat' ? [...$producer['files'], ...array_slice($producer['words'], 1)] : [])] as $file) {
+                $scripts[] = (string) file_text($file, $cwd);
+            }
             foreach ($scripts as $script) {
-                if (($why = from_command($script, $cwd, false, $depth + 1)) !== null) {
+                if (($why = from_command($script, $cwd, false, $depth + 1, $command['env'])) !== null) {
                     return $why;
                 }
             }
@@ -184,6 +210,25 @@ function one_command(array $command, string $cwd, bool $powerShell, int $depth):
     }
 
     return null;
+}
+
+/**
+ * What echo or printf writes. The arguments of printf are read one by one, because its first one can be just "%s\n".
+ *
+ * @param list<string> $words
+ * @return list<string>
+ */
+function printed(array $words): array
+{
+    $arguments = array_slice($words, 1);
+    if (tool_name($words[0]) === 'printf') {
+        return array_map(stripcslashes(...), $arguments);
+    }
+    while (preg_match('/^-[neE]+$/', $arguments[0] ?? '')) {
+        array_shift($arguments);
+    }
+
+    return tool_name($words[0]) === 'echo' ? [stripcslashes(implode(' ', $arguments))] : [];
 }
 
 function tool_name(string $word): string
@@ -434,7 +479,8 @@ function describe(array $arguments, array $env, string $cwd): string
     if (isset($options['help']) || in_array($command, ['help', 'plan', 'snapshot', 'check', 'show', 'list'], true)) {
         return '';
     }
-    $home = (string) ($options['store'] ?? $env['SPAREROW_STORE'] ?? (getenv('SPAREROW_STORE') ?: (getenv('HOME') ?: getenv('USERPROFILE')) . '/.sparerow'));
+    $variable = static fn (string $name): string => (string) ($env[$name] ?? getenv($name));
+    $home = (string) ($options['store'] ?? ($variable('SPAREROW_STORE') ?: ($variable('HOME') ?: $variable('USERPROFILE')) . '/.sparerow'));
     $home = preg_match('~^(?:[a-z]:|[/\\\\])~i', $home) ? $home : "{$cwd}/{$home}";
     $file = "{$home}/{$id}/plan.json";
     $plan = preg_match('/^' . PLAN_ID . '$/', $id) && is_file($file) ? json_decode((string) file_get_contents($file), true) : null;
@@ -458,7 +504,7 @@ function describe(array $arguments, array $env, string $cwd): string
     foreach ($command === 'undo' ? array_keys(array_filter($effects)) : [] as $effect) {
         $text .= "\n- {$effect}";
     }
-    $elsewhere = array_intersect_key($options, array_flip(['wp', 'env', 'database', 'host', 'port']));
+    $elsewhere = array_intersect_key($options, array_flip(['wp', 'env', 'database', 'host', 'port', 'user', 'prefix']));
     foreach ($elsewhere as $name => $value) {
         $text .= "\n- It does not use the saved connection: --{$name}={$value}.";
     }

@@ -2,22 +2,35 @@
 
 declare(strict_types=1);
 
-/** @return array{string, string} decision ("" when the hook says nothing) and reason */
-$ask = static function (string $command, string $tool = 'Bash', array $env = [], string $field = 'command'): array {
+/** Starts the hook. @return callable(): array{string, string} decision ("" when the hook says nothing) and reason */
+$start = static function (string $command, string $tool = 'Bash', array $env = [], string $field = 'command'): callable {
     $process = proc_open([PHP_BINARY, dirname(__DIR__) . '/hooks/guard.php'], [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes, null, $env + getenv());
     fwrite($pipes[0], json_encode(['tool_name' => $tool, 'cwd' => sys_get_temp_dir(), 'tool_input' => [$field => $command]], JSON_THROW_ON_ERROR));
     fclose($pipes[0]);
-    $output = (string) stream_get_contents($pipes[1]);
-    same('', (string) stream_get_contents($pipes[2]), $command);
-    same(0, proc_close($process), $command);
-    $answer = $output === '' ? [] : json_decode($output, true, 8, JSON_THROW_ON_ERROR)['hookSpecificOutput'];
 
-    return [$answer['permissionDecision'] ?? '', $answer['permissionDecisionReason'] ?? ''];
+    return static function () use ($process, $pipes, $command): array {
+        $output = (string) stream_get_contents($pipes[1]);
+        same('', (string) stream_get_contents($pipes[2]), $command);
+        same(0, proc_close($process), $command);
+        $answer = $output === '' ? [] : json_decode($output, true, 8, JSON_THROW_ON_ERROR)['hookSpecificOutput'];
+
+        return [$answer['permissionDecision'] ?? '', $answer['permissionDecisionReason'] ?? ''];
+    };
+};
+$ask = static fn (string|array ...$arguments): array => $start(...$arguments)();
+/** The same decision for every command. Eight at a time, because each one starts PHP. */
+$all = static function (string $decision, array $commands, string $tool = 'Bash') use ($start): void {
+    foreach (array_chunk($commands, 8) as $chunk) {
+        $running = array_map(static fn (string $command) => $start($command, $tool), $chunk);
+        foreach ($running as $i => $answer) {
+            same($decision, $answer()[0], $chunk[$i]);
+        }
+    }
 };
 
 return [
-    'guard asks about commands that change many rows' => [null, static function () use ($ask): void {
-        foreach ([
+    'guard asks about commands that change many rows' => [null, static function () use ($ask, $all): void {
+        $all('ask', [
             'mysql shop -e "DELETE FROM wp_posts WHERE post_title IN (SELECT post_title FROM t)"',
             'wp db query "UPDATE wp_posts SET post_status = \'draft\'"',
             'wp db query "delete p1 from wp_posts p1 join wp_posts p2 on p1.post_title = p2.post_title"',
@@ -55,6 +68,12 @@ return [
             'mysql shop -e "DELETE FROM orders WHERE id = 5 AND 1 XOR 1"',
             "bash <<'EOF'\nwp db reset --yes\nEOF",
             'echo "wp db reset --yes" | bash',
+            'echo -e "cd /var/www\nwp db reset --yes" | bash',
+            "printf '%s\n' 'cd /var/www' 'wp db reset --yes' | sh",
+            'eval "wp db reset --yes"',
+            'Q="SELECT 1"; if [ -f x ]; then Q="DELETE FROM a"; fi; mysql shop -e "$Q"',
+            'Q="DELETE FROM a"; Q="SELECT 1" ls; mysql shop -e "$Q"',
+            'Q="DELETE FROM a"; (Q="SELECT 1"); mysql shop -e "$Q"',
             // And these got past the second one.
             "mysql shop <<'SQL'\nINSERT INTO t VALUES ('" . str_repeat('long article ', 9000) . "');\nDELETE FROM orders;\nSQL",
             'sudo -u www-data wp db reset --yes',
@@ -82,17 +101,13 @@ return [
             'mysql shop -e "WITH old AS (SELECT 1) DELETE FROM orders WHERE id IN (SELECT * FROM old)"',
             "php -r '\$db = new PDO(\"x\"); \$db->exec(\"DELETE FROM users WHERE role = 1\");'",
             "wp eval 'foreach (get_posts([\"numberposts\" => -1]) as \$p) { wp_delete_post(\$p->ID, true); }'",
-        ] as $command) {
-            same('ask', $ask($command)[0], $command);
-        }
+        ]);
         same('ask', $ask('mysql shop -e "DELETE FROM a"', 'PowerShell')[0]);
-        foreach (['foreach ($i in 1..3) { wp post delete $i --force }', "mysql shop -e @'\nDELETE FROM a\n'@", 'Get-Content missing.sql | & "C:\\mysql\\bin\\mysql.exe" shop', "mysql `\n shop -e 'TRUNCATE a'"] as $command) {
-            same('ask', $ask($command, 'PowerShell')[0], $command);
-        }
+        $all('ask', ['foreach ($i in 1..3) { wp post delete $i --force }', "mysql shop -e @'\nDELETE FROM a\n'@", 'Get-Content missing.sql | & "C:\\mysql\\bin\\mysql.exe" shop', "mysql `\n shop -e 'TRUNCATE a'"], 'PowerShell');
         same('ask', $ask('DELETE FROM users WHERE active = false', 'mcp__supabase__execute_sql', [], 'query')[0]);
     }],
-    'guard keeps quiet about everything else' => [null, static function () use ($ask): void {
-        foreach ([
+    'guard keeps quiet about everything else' => [null, static function () use ($ask, $all): void {
+        $all('', [
             'mysql shop -e "SELECT * FROM orders WHERE status = \'closed\'"',
             'mysql shop -e "UPDATE orders SET status = \'paid\' WHERE id = 5"',
             'wp db query "DELETE FROM wp_posts WHERE ID = 12 LIMIT 1"',
@@ -130,13 +145,11 @@ return [
             'php skills/bulk-change/scripts/sparerow.php plan spec.json',
             'php skills/bulk-change/scripts/sparerow.php snapshot 20261228-101010-a-b1c2',
             'php skills/bulk-change/scripts/sparerow.php check 20261228-101010-a-b1c2',
-        ] as $command) {
-            same('', $ask($command)[0], $command);
-        }
+        ]);
         same('', $ask('foreach ($f in 1..3) { php -l $f }; wp post delete 12', 'PowerShell')[0]);
         same('', $ask('SELECT * FROM users', 'mcp__supabase__execute_sql', [], 'query')[0]);
     }],
-    'guard reads the files a command runs' => [null, static function () use ($ask): void {
+    'guard reads the files a command runs' => [null, static function () use ($ask, $all): void {
         $file = sys_get_temp_dir() . '/sparerow-guard-' . getmypid() . '.sql';
         file_put_contents($file, "-- tidy up\nDELETE FROM wp_posts WHERE post_status = 'trash';");
         try {
@@ -158,12 +171,12 @@ return [
             array_map(unlink(...), glob(substr($file, 0, -4) . '.*') ?: []);
         }
     }],
-    'guard can refuse or be turned off' => [null, static function () use ($ask): void {
+    'guard can refuse or be turned off' => [null, static function () use ($ask, $all): void {
         same('deny', $ask('mysql shop -e "TRUNCATE orders"', 'Bash', ['SPAREROW_GUARD' => 'deny'])[0]);
         same('ask', $ask('php sparerow.php apply 20261228-101010-a-b1c2', 'Bash', ['SPAREROW_GUARD' => 'deny'])[0]);
         same('', $ask('mysql shop -e "TRUNCATE orders"', 'Bash', ['SPAREROW_GUARD' => 'off'])[0]);
     }],
-    'guard tells the person what apply will do' => ['laravel', static function (Bench $b) use ($ask): void {
+    'guard tells the person what apply will do' => ['laravel', static function (Bench $b) use ($ask, $all): void {
         $id = $b->snapshot(['title' => 'Remove closed customers', 'table' => 'customers', 'action' => 'delete', 'where' => "name LIKE 'Bohdan%'", 'related' => ['visits.customer_id' => 'delete', 'notes.notable_id' => 'keep']]);
         [$decision, $reason] = $ask("php -d extension=pdo_mysql \"scripts/sparerow.php\" apply {$id}");
         same('ask', $decision);
@@ -176,18 +189,25 @@ return [
         foreach (["V=undo; php sparerow.php \$V {$id}", "php sparerow.php un\"do\" {$id}", "php sparerow.php un\\do {$id}", "sudo php sparerow.php undo {$id}"] as $command) {
             same(['ask', true], [($r = $ask($command))[0], str_contains($r[1], 'take back')], $command . $r[1]);
         }
-        foreach (['php sparerow.php $VERB ' . $id, 'php sparerow.php apply $(ls)', 'ls | xargs php sparerow.php apply', 'find . -name x -exec php sparerow.php undo {} +'] as $command) {
-            same('ask', $ask($command)[0], $command);
-        }
-        foreach (["php sparerow.php show {$id}", "php sparerow.php --help apply {$id}", 'git add sparerow.php', 'grep undo sparerow.php'] as $command) {
-            same('', $ask($command)[0], $command);
-        }
+        $all('ask', ['php sparerow.php $VERB ' . $id, 'php sparerow.php apply $(ls)', 'ls | xargs php sparerow.php apply', 'find . -name x -exec php sparerow.php undo {} +']);
+        $all('ask', ["php sparerow.php show {$id}; \$PHP sparerow.php undo {$id}", "php sparerow.php show {$id} # sparerow.php\npython x.py sparerow.php undo {$id}", "php8 sparerow.php undo {$id}",
+            "/usr/bin/php8.3-cli sparerow.php undo {$id}", "\$PHP \$TOOL undo {$id}", "V=undo; V=show true; php sparerow.php \$V {$id}", "V=show; [ -f x ] && V=undo; php sparerow.php \$V {$id}",
+            "V=show; read V; php sparerow.php \$V {$id}", "eval 'php sparerow.php undo {$id}'", "./sparerow.php undo {$id}"]);
+        same('ask', $ask("if (\$x) { & \$php sparerow.php undo {$id} }", 'PowerShell')[0]);
+        $all('', ["V=undo; V=show; php sparerow.php \$V {$id}", "git commit -m 'sparerow.php undo'", "php -l sparerow.php && echo undo {$id}"]);
+        $all('', ["php sparerow.php show {$id}", "php sparerow.php --help apply {$id}", 'git add sparerow.php', 'grep undo sparerow.php']);
         $undo = $ask("php sparerow.php undo {$id} --conflicts=overwrite --conflicts=stop; echo --remove-added")[1];
         same([false, false], [str_contains($undo, 'replaces newer edits'), str_contains($undo, 'deletes rows that were added')], $undo);
         same(true, str_contains($ask("php sparerow.php undo {$id} \"--conflicts=over\"write")[1], 'replaces newer edits'));
         same(true, str_contains($ask("php sparerow.php undo {$id} --same-data --host=live.example")[1], '--host=live.example'));
-        foreach (['SPAREROW_STORE=/nowhere php', 'export SPAREROW_STORE=/nowhere; php', 'env SPAREROW_STORE=/nowhere php'] as $start) {
+        foreach (['SPAREROW_STORE= HOME=/nowhere USERPROFILE=/nowhere php', 'SPAREROW_STORE=/nowhere; php', 'SPAREROW_STORE=/nowhere php', 'export SPAREROW_STORE=/nowhere; php', 'env SPAREROW_STORE=/nowhere php'] as $start) {
             same(true, str_contains($ask("{$start} sparerow.php apply {$id}")[1], 'could not be read'), $start);
+        }
+        same(true, str_contains($ask("SPAREROW_STORE=/nowhere bash -c 'php sparerow.php apply {$id}'")[1], 'could not be read'));
+        // Every option that can point the undo at another database is shown.
+        preg_match('/const OPTIONS = \[(.+?)\]/', (string) file_get_contents(dirname(__DIR__) . '/skills/bulk-change/scripts/src/Source.php'), $m);
+        foreach (explode("', '", trim($m[1], "'")) as $option) {
+            same(true, str_contains($ask("php sparerow.php undo {$id} --{$option}=other")[1], "--{$option}=other"), $option);
         }
         same(true, str_contains($ask("\$env:SPAREROW_STORE = '/nowhere'; php sparerow.php apply {$id}", 'PowerShell')[1], 'could not be read'));
         same(true, str_contains($ask("php sparerow.php apply {$id} --store=/nowhere --store='" . getenv('SPAREROW_STORE') . "'")[1], 'Remove closed customers'));

@@ -37,6 +37,14 @@ final class Shell
 
     private int $loops = 0;
 
+    /** Open if, case and loops, and open parentheses: what is set inside may never happen, or ends with them. */
+    private int $blocks = 0;
+
+    private int $parentheses = 0;
+
+    /** The command stands after && or ||, so it may not run. */
+    private bool $maybe = false;
+
     /** PowerShell: a loop has started and its { has not come yet. */
     private bool $loopAhead = false;
 
@@ -75,6 +83,7 @@ final class Shell
             } elseif ($two === '||' || $two === '&&') {
                 $this->at += 2;
                 $this->end(false);
+                $this->maybe = true;
             } elseif ($c === '&' && $this->powerShell && $this->command['words'] === []) {
                 // The call operator: & "C:\path\mysql.exe"
                 $this->at++;
@@ -84,6 +93,7 @@ final class Shell
             } elseif (($c === '&' && ($this->text[$this->at + 1] ?? '') !== '>') || str_contains(';()', $c) || $this->brace($c)) {
                 $this->at++;
                 $this->end(false);
+                $this->parentheses = max(0, $this->parentheses + (['(' => 1, ')' => -1][$c] ?? 0));
                 if ($this->powerShell && $c === '{') {
                     $this->braces[] = $this->loopAhead;
                     $this->loops += $this->loopAhead ? 1 : 0;
@@ -123,19 +133,17 @@ final class Shell
         if ($this->command['words'] === []) {
             if (preg_match($this->powerShell ? '/^\$(?:env:)?(\w+)$/i' : '/^(\w+)=(.*)$/s', $word, $m)) {
                 if (!$this->powerShell) {
+                    // V=1 command sets V for that command only: end() decides.
                     $this->command['env'][$m[1]] = $m[2];
-                    $this->variables[$m[1]] = $m[2];
                 } elseif (preg_match('/\G\s*=\s*/', $this->text, $equals, 0, $this->at)) {
                     $this->at += strlen($equals[0]);
-                    $this->variables[$m[1]] = $this->word();
-                    if (str_contains($word, ':')) {
-                        $this->exported[$m[1]] = $this->variables[$m[1]];
-                    }
+                    $this->set($m[1], $this->word(), str_contains($word, ':'));
                 }
 
                 return;
             }
             $lower = strtolower($word);
+            $this->blocks = max(0, $this->blocks + (['if' => 1, 'case' => 1, 'for' => 1, 'while' => 1, 'until' => 1, 'fi' => -1, 'esac' => -1, 'done' => -1][$lower] ?? 0));
             if (in_array($lower, ['for', 'while', 'until', 'foreach', 'foreach-object', '%'], true)) {
                 $this->loops += $this->powerShell ? 0 : 1;
                 $this->loopAhead = $this->powerShell;
@@ -143,16 +151,32 @@ final class Shell
                 $this->loops = max(0, $this->loops - 1);
             }
             // These come before a command and are not one.
-            if (in_array($lower, ['do', 'then', 'else', 'elif', 'if', 'while', 'until', 'done', 'fi', '!', 'eval', 'foreach-object', '%'], true)) {
+            if (in_array($lower, ['do', 'then', 'else', 'elif', 'if', 'while', 'until', 'done', 'fi', '!', 'foreach-object', '%'], true)) {
                 return;
             }
         }
         $this->command['words'][] = $word;
-        if ($this->command['words'][0] === 'export' && preg_match('/^(\w+)(?:=(.*))?$/s', $word, $m)) {
+        $first = $this->command['words'][0];
+        if ($first === 'export' && preg_match('/^(\w+)(?:=(.*))?$/s', $word, $m)) {
             $value = $m[2] ?? $this->variables[$m[1]] ?? null;
             if ($value !== null) {
-                $this->variables[$m[1]] = $this->exported[$m[1]] = $value;
+                $this->set($m[1], $value, true);
             }
+        } elseif (in_array($first, ['for', 'read', 'unset', 'local', 'declare', 'typeset', 'readonly', 'mapfile', 'readarray'], true)
+            && preg_match('/^(\w+)(?:=.*)?$/s', $word, $m) || preg_match('/^(\w+)\+=/', $first, $m)) {
+            // The value comes from somewhere else.
+            $this->variables[$m[1]] = '$' . $m[1];
+        }
+    }
+
+    /** A second value that may or may not be there makes the variable unknown. */
+    private function set(string $name, string $value, bool $export): void
+    {
+        $sure = !$this->maybe && $this->blocks === 0 && $this->parentheses === 0 && $this->braces === [];
+        $value = $sure || ($this->variables[$name] ?? $value) === $value ? $value : '$' . $name;
+        $this->variables[$name] = $value;
+        if ($export || isset($this->exported[$name]) || getenv($name) !== false) {
+            $this->exported[$name] = $value;
         }
     }
 
@@ -165,7 +189,12 @@ final class Shell
             // One step back is enough, and copies of the whole chain would grow with its square.
             $this->pipeline = [['from' => []] + $this->command];
             $this->all[] = $this->command;
+        } else {
+            foreach ($this->command['env'] as $name => $value) {
+                $this->set($name, $value, false);
+            }
         }
+        $this->maybe = false;
         // A heredoc can start before the line ends, so remember where its text belongs.
         foreach ($this->waiting as $i => $heredoc) {
             $this->waiting[$i][2] ??= count($this->all) - 1;
