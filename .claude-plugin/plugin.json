@@ -1,0 +1,14 @@
+{
+  "name": "sparerow",
+  "displayName": "Sparerow",
+  "version": "0.1.0",
+  "description": "Bulk database changes that Claude can take back: plans the change, finds what it would break, copies the rows, proves the result and undoes it. For WordPress, Laravel and any MySQL or MariaDB database.",
+  "author": {
+    "name": "Vova Dudnyk",
+    "url": "https://github.com/vovaddk"
+  },
+  "homepage": "https://github.com/vovaddk/sparerow",
+  "repository": "https://github.com/vovaddk/sparerow",
+  "license": "MIT",
+  "keywords": ["database", "mysql", "mariadb", "wordpress", "laravel", "safety", "undo"]
+}

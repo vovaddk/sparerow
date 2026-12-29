@@ -1,0 +1,29 @@
+{
+  "description": "Asks before a command that changes many database rows at once",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "php",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/guard.php"],
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "^mcp__.*(sql|query|database|db).*$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "php",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/guard.php"],
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

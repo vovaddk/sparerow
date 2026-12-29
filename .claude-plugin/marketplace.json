@@ -1,0 +1,14 @@
+{
+  "name": "sparerow",
+  "description": "Sparerow: bulk database changes that can be taken back",
+  "owner": {
+    "name": "Vova Dudnyk"
+  },
+  "plugins": [
+    {
+      "name": "sparerow",
+      "source": "./",
+      "description": "Bulk database changes that Claude can take back"
+    }
+  ]
+}
