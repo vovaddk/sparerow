@@ -48,6 +48,13 @@ return [
             'bash -c "wp db reset --yes"',
             'SQL="DELETE FROM orders"; mysql shop -e "$SQL"',
             'mysql shop -e "$(cat missing.sql)"',
+            // A security review found these.
+            array_reduce(range(1, 5), static fn (string $inner) => "bash -c '" . str_replace("'", "'\\''", $inner) . "'", 'wp db reset --yes'),
+            'mysql shop -e "/*M! DELETE FROM orders */"',
+            'mysql shop -e "/*M!100100 DELETE FROM orders */"',
+            'mysql shop -e "DELETE FROM orders WHERE id = 5 AND 1 XOR 1"',
+            "bash <<'EOF'\nwp db reset --yes\nEOF",
+            'echo "wp db reset --yes" | bash',
             // And these got past the second one.
             "mysql shop <<'SQL'\nINSERT INTO t VALUES ('" . str_repeat('long article ', 9000) . "');\nDELETE FROM orders;\nSQL",
             'sudo -u www-data wp db reset --yes',
@@ -163,9 +170,32 @@ return [
         foreach (["S=scripts/sparerow.php; php \"\$S\" apply {$id}", "php scripts/sparerow.php \\\n  apply \\\n  {$id}", "php scripts/sparerow.php --json apply '{$id}'"] as $command) {
             same(['ask', $reason], $ask($command), $command);
         }
+        // Whatever hides the verb, the plan or the options, a person is asked, and is not told something else.
+        $bash = "bash -c 'php scripts/sparerow.php apply {$id}'";
+        same(['ask', $reason], $ask($bash), $bash);
+        foreach (["V=undo; php sparerow.php \$V {$id}", "php sparerow.php un\"do\" {$id}", "php sparerow.php un\\do {$id}", "sudo php sparerow.php undo {$id}"] as $command) {
+            same(['ask', true], [($r = $ask($command))[0], str_contains($r[1], 'take back')], $command . $r[1]);
+        }
+        foreach (['php sparerow.php $VERB ' . $id, 'php sparerow.php apply $(ls)', 'ls | xargs php sparerow.php apply', 'find . -name x -exec php sparerow.php undo {} +'] as $command) {
+            same('ask', $ask($command)[0], $command);
+        }
+        foreach (["php sparerow.php show {$id}", "php sparerow.php --help apply {$id}", 'git add sparerow.php', 'grep undo sparerow.php'] as $command) {
+            same('', $ask($command)[0], $command);
+        }
+        $undo = $ask("php sparerow.php undo {$id} --conflicts=overwrite --conflicts=stop; echo --remove-added")[1];
+        same([false, false], [str_contains($undo, 'replaces newer edits'), str_contains($undo, 'deletes rows that were added')], $undo);
+        same(true, str_contains($ask("php sparerow.php undo {$id} \"--conflicts=over\"write")[1], 'replaces newer edits'));
+        same(true, str_contains($ask("php sparerow.php undo {$id} --same-data --host=live.example")[1], '--host=live.example'));
+        foreach (['SPAREROW_STORE=/nowhere php', 'export SPAREROW_STORE=/nowhere; php', 'env SPAREROW_STORE=/nowhere php'] as $start) {
+            same(true, str_contains($ask("{$start} sparerow.php apply {$id}")[1], 'could not be read'), $start);
+        }
+        same(true, str_contains($ask("\$env:SPAREROW_STORE = '/nowhere'; php sparerow.php apply {$id}", 'PowerShell')[1], 'could not be read'));
+        same(true, str_contains($ask("php sparerow.php apply {$id} --store=/nowhere --store='" . getenv('SPAREROW_STORE') . "'")[1], 'Remove closed customers'));
         $undo = $ask("php scripts/sparerow.php undo {$id} --conflicts=overwrite --remove-added")[1];
         same([true, true, false], [str_contains($undo, 'replaces newer edits'), str_contains($undo, 'deletes rows that were added'), str_contains($undo, 'outside the plan')], $undo);
         same(true, str_contains($ask("php scripts/sparerow.php forget {$id}")[1], 'the only copy'));
+        $both = $ask("wp db reset --yes; php scripts/sparerow.php forget {$id}")[1];
+        same([true, true], [str_contains($both, 'the only copy'), str_contains($both, 'wp db reset replaces')], $both);
         same('deny', $ask("php scripts/sparerow.php apply {$id} && wp db reset --yes", 'Bash', ['SPAREROW_GUARD' => 'deny'])[0]);
         foreach (['Remove closed customers: delete 3 rows of customers and 8 related rows', $b->database, 'will point at nothing'] as $text) {
             same(true, str_contains($reason, $text), $reason);

@@ -28,8 +28,12 @@ if ($mode === 'off' || !is_array($input) || !is_array($input['tool_input'] ?? nu
 }
 $tool = (string) ($input['tool_name'] ?? '');
 $command = (string) ($input['tool_input']['command'] ?? '');
-$ours = str_starts_with($tool, 'mcp__') ? [] : own_commands($command);
 $why = str_starts_with($tool, 'mcp__') ? from_mcp($input['tool_input']) : from_command($command, (string) ($input['cwd'] ?? getcwd()), $tool === 'PowerShell');
+[$ours, $understood] = own_commands();
+// A call that was not understood must not pass in silence.
+if ($understood < substr_count($command, 'sparerow.php') && preg_match('/\bphp\b.*sparerow\.php/is', $command) && preg_match('/\b(?:apply|undo|forget)\b/i', $command)) {
+    $ours[] = 'Sparerow: this command may run or take back a plan. It cannot be read well enough to say which one.';
+}
 if ($why !== null) {
     $ours[] = "Sparerow: {$why}. There is no plan, copy or undo for this. The bulk-change skill can do it so that it can be taken back.";
 }
@@ -42,15 +46,20 @@ echo json_encode(['hookSpecificOutput' => [
     'permissionDecisionReason' => implode("\n", $ours),
 ]], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
 
-/** @return list<string> what each "apply", "undo" and "forget" on the line will do */
-function own_commands(string $line): array
+/**
+ * Collects what the calls of sparerow.php on this line will do. An empty text is a call that changes nothing.
+ *
+ * @return array{list<string>, int} the texts, and how many calls were understood
+ */
+function own_commands(?string $found = null): array
 {
-    if (!str_contains($line, 'sparerow.php')) {
-        return [];
+    static $all = [], $count = 0;
+    if ($found !== null) {
+        $count++;
+        $all[$found] = $found;
     }
-    preg_match_all('/\b(apply|undo|forget)\b["\']?(?:[\s\\\\`]|--\S+)*["\']?(' . PLAN_ID . '|\$\{?\w+)/i', $line, $found, PREG_SET_ORDER);
 
-    return array_map(static fn (array $m) => describe($m[1], $m[2], $line), $found);
+    return [array_values(array_filter($all)), $count];
 }
 
 /** @param array<string, mixed> $input */
@@ -67,7 +76,10 @@ function from_mcp(array $input): ?string
 
 function from_command(string $line, string $cwd, bool $powerShell, int $depth = 0): ?string
 {
-    $commands = $depth > 3 ? [] : Shell::commands($line, $powerShell);
+    if ($depth > 3) {
+        return trim($line) === '' ? null : 'the command is nested too deeply to be read before it runs';
+    }
+    $commands = Shell::commands($line, $powerShell);
     foreach ($commands as $command) {
         // A script that the same line writes and then runs.
         foreach ($command['to'] as $file) {
@@ -75,13 +87,14 @@ function from_command(string $line, string $cwd, bool $powerShell, int $depth = 
             written($file, implode("\n", [...$command['input'], ...(in_array(tool_name($command['words'][0]), ['echo', 'printf'], true) ? $words : [])]));
         }
     }
+    $first = null;
     foreach ($commands as $command) {
-        if (($why = one_command($command, $cwd, $powerShell, $depth)) !== null) {
-            return $why;
-        }
+        // The rest is read too, because it can hold a call of sparerow.php.
+        $why = one_command($command, $cwd, $powerShell, $depth);
+        $first ??= $why;
     }
 
-    return null;
+    return $first;
 }
 
 /** @param array<string, mixed> $command */
@@ -93,6 +106,12 @@ function one_command(array $command, string $cwd, bool $powerShell, int $depth):
         // The real command comes somewhere after the options.
         foreach ($words as $i => $word) {
             if ($i > 0 && in_array(tool_name($word), ['mysql', 'mariadb', 'psql', 'sqlite3', 'wp', 'php', 'artisan', 'dropdb', 'mysqladmin', 'mysqlimport', 'bash', 'sh', 'su', 'ssh', 'xargs'], true)) {
+                foreach (array_slice($words, 1, $i - 1) as $setting) {
+                    if (preg_match('/^(\w+)=(.*)$/s', $setting, $m)) {
+                        $command['env'][$m[1]] = $m[2];
+                    }
+                }
+
                 return one_command(['words' => array_slice($words, $i), 'loop' => $command['loop'] || $name === 'xargs'] + $command, $cwd, $powerShell, $depth);
             }
         }
@@ -127,6 +146,15 @@ function one_command(array $command, string $cwd, bool $powerShell, int $depth):
                     return from_command($text, $cwd, false, $depth + 1);
                 }
             }
+            // A script from a heredoc or from echo before the pipe.
+            $producer = end($command['from']);
+            $scripts = [...$command['input'], ...($producer !== false && in_array(tool_name($producer['words'][0]), ['echo', 'printf', 'cat'], true)
+                ? [...$producer['input'], implode(' ', array_slice($producer['words'], 1))] : [])];
+            foreach ($scripts as $script) {
+                if (($why = from_command($script, $cwd, false, $depth + 1)) !== null) {
+                    return $why;
+                }
+            }
 
             return null;
         case 'mysql': case 'mariadb': case 'psql': case 'sqlite3': case 'mycli': case 'sqlcmd':
@@ -151,6 +179,8 @@ function one_command(array $command, string $cwd, bool $powerShell, int $depth):
             return artisan($arguments, $command, $cwd);
         case 'php':
             return php($arguments, $command, $cwd);
+        case 'sparerow.php':
+            own_commands(describe($arguments, $command['env'], $cwd));
     }
 
     return null;
@@ -275,7 +305,8 @@ function php(array $arguments, array $command, string $cwd): ?string
             return match (true) {
                 $name === 'artisan' => artisan($rest, $command, $cwd),
                 in_array($name, ['wp', 'wp-cli'], true) => wp($rest, $command, $cwd),
-                default => str_contains($arguments[$i], 'vendor') || $name === 'sparerow.php' ? null : code_file($arguments[$i], $cwd, false),
+                $name === 'sparerow.php' => one_command(['words' => [$name, ...$rest]] + $command, $cwd, false, 0),
+                default => str_contains($arguments[$i], 'vendor') ? null : code_file($arguments[$i], $cwd, false),
             };
         }
     }
@@ -382,17 +413,33 @@ function file_text(string $file, string $cwd): ?string
     return is_file($path) && filesize($path) < 5_000_000 && !preg_match('/\.(?:gz|bz2|zst|xz|zip)$/i', $path) ? (string) file_get_contents($path) : null;
 }
 
-function describe(string $command, string $id, string $line): string
+/**
+ * What a call of sparerow.php will do, or "" when it changes nothing. It reads the arguments as the tool does.
+ *
+ * @param list<string> $arguments
+ * @param array<string, string> $env
+ */
+function describe(array $arguments, array $env, string $cwd): string
 {
-    $home = getenv('SPAREROW_STORE') ?: (getenv('HOME') ?: getenv('USERPROFILE')) . '/.sparerow';
-    if (preg_match('/--store=["\']?([^\s"\']+)/', $line, $m)) {
-        $home = $m[1];
+    $options = $plain = [];
+    foreach ($arguments as $argument) {
+        if (str_starts_with($argument, '--')) {
+            [$name, $value] = [...explode('=', substr($argument, 2), 2), true];
+            $options[$name] = $value;
+        } else {
+            $plain[] = $argument;
+        }
     }
-    $command = strtolower($command);
+    [$command, $id] = [$plain[0] ?? 'help', $plain[1] ?? ''];
+    if (isset($options['help']) || in_array($command, ['help', 'plan', 'snapshot', 'check', 'show', 'list'], true)) {
+        return '';
+    }
+    $home = (string) ($options['store'] ?? $env['SPAREROW_STORE'] ?? (getenv('SPAREROW_STORE') ?: (getenv('HOME') ?: getenv('USERPROFILE')) . '/.sparerow'));
+    $home = preg_match('~^(?:[a-z]:|[/\\\\])~i', $home) ? $home : "{$cwd}/{$home}";
     $file = "{$home}/{$id}/plan.json";
-    $plan = is_file($file) ? json_decode((string) file_get_contents($file), true) : null;
-    if (!is_array($plan)) {
-        return "Sparerow: {$command} of plan {$id}, which could not be read.";
+    $plan = preg_match('/^' . PLAN_ID . '$/', $id) && is_file($file) ? json_decode((string) file_get_contents($file), true) : null;
+    if (!is_array($plan) || !in_array($command, ['apply', 'undo', 'forget'], true)) {
+        return "Sparerow: {$command} " . ($id === '' ? 'of a plan that is not named here' : "of plan {$id}, which could not be read") . '.';
     }
     $rows = count($plan['keys']);
     if ($command === 'forget') {
@@ -403,13 +450,17 @@ function describe(string $command, string $id, string $line): string
         ? "Sparerow: take back \"{$plan['spec']['title']}\" ({$rows} rows of {$plan['spec']['table']})"
         : "Sparerow: {$plan['spec']['title']}: {$plan['spec']['action']} {$rows} rows of {$plan['spec']['table']}" . ($extra > 0 ? " and {$extra} related rows" : '');
     $text .= " in {$plan['source']['database']} at {$plan['source']['host']}, environment: {$plan['source']['environment']}.";
-    $destroys = [
-        '--conflicts=overwrite' => 'It replaces newer edits of these rows with the old values.',
-        '--remove-added' => 'It deletes rows that were added after the copy was made.',
-        '--outside=restore' => 'It puts back old values in rows outside the plan too, whoever changed them.',
+    $effects = [
+        'It replaces newer edits of these rows with the old values.' => ($options['conflicts'] ?? '') === 'overwrite',
+        'It deletes rows that were added after the copy was made.' => isset($options['remove-added']),
+        'It puts back old values in rows outside the plan too, whoever changed them.' => ($options['outside'] ?? '') === 'restore',
     ];
-    foreach ($command === 'undo' ? $destroys : [] as $flag => $effect) {
-        $text .= preg_match('/' . preg_quote($flag, '/') . '\b/', $line) ? "\n- {$effect}" : '';
+    foreach ($command === 'undo' ? array_keys(array_filter($effects)) : [] as $effect) {
+        $text .= "\n- {$effect}";
+    }
+    $elsewhere = array_intersect_key($options, array_flip(['wp', 'env', 'database', 'host', 'port']));
+    foreach ($elsewhere as $name => $value) {
+        $text .= "\n- It does not use the saved connection: --{$name}={$value}.";
     }
     foreach ($plan['findings'] as $finding) {
         if ($command === 'apply' && in_array($finding['level'], ['accepted', 'warn'], true)) {
@@ -422,10 +473,10 @@ function describe(string $command, string $id, string $line): string
 
 function bulk_sql(string $sql): ?string
 {
-    // Text in quotes is data and comments do nothing, except /*! … */, which the server runs.
+    // Text in quotes is data and comments do nothing, except /*! … */ and /*M! … */, which the server runs.
     // The possessive quantifiers matter: without them one long article in a dump is more than PCRE can take.
     $sql = preg_replace_callback(
-        '~(\'(?:[^\'\\\\]++|\\\\.|\'\')*+\'|"(?:[^"\\\\]++|\\\\.|"")*+")|/\*!\d*|/\*[^*]*+(?:\*(?!/)[^*]*+)*+\*/|\*/|(?:--(?=\s)|#)[^\n]*+~s',
+        '~(\'(?:[^\'\\\\]++|\\\\.|\'\')*+\'|"(?:[^"\\\\]++|\\\\.|"")*+")|/\*M?!\d*|/\*[^*]*+(?:\*(?!/)[^*]*+)*+\*/|\*/|(?:--(?=\s)|#)[^\n]*+~s',
         static fn (array $m) => isset($m[1]) ? (preg_match('/^.\d+.$/', $m[1]) ? $m[1] : "'x'") : ' ',
         $sql,
     );
@@ -459,7 +510,7 @@ function bulk_sql(string $sql): ?string
 function one_row(string $statement): bool
 {
     if (!preg_match('/^\s*(?:UPDATE\s+(?:(?:LOW_PRIORITY|IGNORE)\s+)*[`"\w.:]+(?:\s+(?:AS\s+)?\w+)?\s+SET\b|DELETE\s+(?:(?:LOW_PRIORITY|QUICK|IGNORE)\s+)*FROM\s+[`"\w.:]+(?:\s+(?:AS\s+)?\w+)?\s+WHERE\b)/i', $statement)
-        || preg_match('/\b(?:SELECT|JOIN|OR)\b|\|\|/i', $statement)) {
+        || preg_match('/\b(?:SELECT|JOIN|OR|XOR)\b|\|\|/i', $statement)) {
         return false;
     }
 

@@ -9,9 +9,9 @@ namespace Sparerow\Guard;
  * simple variables. It is not a full parser: what it does not understand, it passes on as text.
  *
  * Each command: its words, the text and the files it reads, the files it writes, whether it runs in a loop,
- * and the command before the pipe.
+ * the variables it gets from this line, and the command before the pipe.
  *
- * @phpstan-type Command array{words: list<string>, input: list<string>, files: list<string>, to: list<string>, loop: bool, from: list<mixed>}
+ * @phpstan-type Command array{words: list<string>, input: list<string>, files: list<string>, to: list<string>, env: array<string, string>, loop: bool, from: list<mixed>}
  */
 final class Shell
 {
@@ -19,6 +19,9 @@ final class Shell
 
     /** @var array<string, string> */
     private array $variables = [];
+
+    /** @var array<string, string> the variables that programs started later can see */
+    private array $exported = [];
 
     /** @var list<array{string, bool}> heredocs whose text starts on the next line: end word, tabs allowed */
     private array $waiting = [];
@@ -40,7 +43,7 @@ final class Shell
     /** @var list<bool> open PowerShell braces, true for the body of a loop */
     private array $braces = [];
 
-    private const NOTHING = ['words' => [], 'input' => [], 'files' => [], 'to' => [], 'loop' => false, 'from' => []];
+    private const NOTHING = ['words' => [], 'input' => [], 'files' => [], 'to' => [], 'env' => [], 'loop' => false, 'from' => []];
 
     private function __construct(private readonly string $text, private readonly bool $powerShell)
     {
@@ -118,12 +121,16 @@ final class Shell
     private function add(string $word): void
     {
         if ($this->command['words'] === []) {
-            if (preg_match($this->powerShell ? '/^\$(\w+)$/' : '/^(\w+)=(.*)$/s', $word, $m)) {
+            if (preg_match($this->powerShell ? '/^\$(?:env:)?(\w+)$/i' : '/^(\w+)=(.*)$/s', $word, $m)) {
                 if (!$this->powerShell) {
+                    $this->command['env'][$m[1]] = $m[2];
                     $this->variables[$m[1]] = $m[2];
                 } elseif (preg_match('/\G\s*=\s*/', $this->text, $equals, 0, $this->at)) {
                     $this->at += strlen($equals[0]);
                     $this->variables[$m[1]] = $this->word();
+                    if (str_contains($word, ':')) {
+                        $this->exported[$m[1]] = $this->variables[$m[1]];
+                    }
                 }
 
                 return;
@@ -141,12 +148,19 @@ final class Shell
             }
         }
         $this->command['words'][] = $word;
+        if ($this->command['words'][0] === 'export' && preg_match('/^(\w+)(?:=(.*))?$/s', $word, $m)) {
+            $value = $m[2] ?? $this->variables[$m[1]] ?? null;
+            if ($value !== null) {
+                $this->variables[$m[1]] = $this->exported[$m[1]] = $value;
+            }
+        }
     }
 
     private function end(bool $pipe): void
     {
         if ($this->command['words'] !== []) {
             $this->command['loop'] = $this->loops > 0;
+            $this->command['env'] += $this->exported;
             $this->command['from'] = $this->pipeline;
             // One step back is enough, and copies of the whole chain would grow with its square.
             $this->pipeline = [['from' => []] + $this->command];
